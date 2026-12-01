@@ -1,6 +1,7 @@
-﻿import os
+import os
 import re
 import json
+import uuid
 import asyncio
 import logging
 from aiohttp import web
@@ -42,7 +43,6 @@ def save_json(filename, data):
 scammers_db = load_json(DATA_FILE)
 pending_reports = load_json(PENDING_FILE)
 
-# Буфер для альбомов (media_group_id -> список элементов)
 media_group_buffer = {}
 media_group_tasks = {}
 
@@ -58,6 +58,10 @@ class ReportForm(StatesGroup):
     waiting_details = State()
 
 
+class ManageReportsForm(StatesGroup):
+    waiting_target = State()
+
+
 def get_reply_menu():
     builder = ReplyKeyboardBuilder()
     builder.button(text="Подать жалобу")
@@ -70,6 +74,7 @@ def get_reply_menu():
 
 def get_admin_inline_menu():
     builder = InlineKeyboardBuilder()
+    builder.button(text="Управление жалобами", callback_data="manage_reports")
     builder.button(text="Список базы", callback_data="list_scammers")
     builder.button(text="Статистика", callback_data="stats")
     builder.adjust(1)
@@ -123,6 +128,25 @@ def extract_target(text: str):
     return None
 
 
+def normalize_entry_complaints(db_entry):
+    """Возвращает список жалоб из записи в любом формате (старом или новом)."""
+    if isinstance(db_entry, dict):
+        if isinstance(db_entry.get("complaints"), list) and db_entry["complaints"]:
+            return db_entry["complaints"]
+        return [{
+            "id": db_entry.get("complaint_id") or "legacy_0",
+            "reason": db_entry.get("reason", "Не указана"),
+            "proof": db_entry.get("proof", "-"),
+            "post_link": db_entry.get("post_link") or CHANNEL_LINK,
+        }]
+    return [{
+        "id": "legacy_0",
+        "reason": str(db_entry),
+        "proof": "-",
+        "post_link": CHANNEL_LINK,
+    }]
+
+
 def resolve_display_id(target: str, message: types.Message, db_entry):
     if isinstance(db_entry, dict) and db_entry.get("id"):
         return f"<code>{db_entry['id']}</code>"
@@ -139,35 +163,80 @@ def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link:
     extracted = extract_target(raw_target) or raw_target.strip()
     key = extracted
     scammer_id = extracted if extracted.isdigit() else None
+    final_post_link = post_link or CHANNEL_LINK
 
-    existing = scammers_db.get(key)
-    final_post_link = post_link or (existing.get("post_link") if isinstance(existing, dict) else None) or CHANNEL_LINK
-
-    scammers_db[key] = {
+    new_complaint = {
+        "id": uuid.uuid4().hex[:8],
         "reason": reason,
         "proof": proof,
-        "id": scammer_id,
         "post_link": final_post_link,
     }
+
+    existing_key, existing_val = find_scammer_entry(key)
+    if existing_key:
+        key = existing_key
+        complaints = list(normalize_entry_complaints(existing_val))
+        complaints.append(new_complaint)
+        existing_id = existing_val.get("id") if isinstance(existing_val, dict) else scammer_id
+        scammers_db[key] = {
+            "id": existing_id or scammer_id,
+            "reason": complaints[-1]["reason"],
+            "proof": complaints[-1]["proof"],
+            "post_link": complaints[-1]["post_link"],
+            "complaints": complaints,
+        }
+    else:
+        scammers_db[key] = {
+            "id": scammer_id,
+            "reason": reason,
+            "proof": proof,
+            "post_link": final_post_link,
+            "complaints": [new_complaint],
+        }
+
     save_json(DATA_FILE, scammers_db)
     return key
 
 
 def find_scammer_entry(target: str):
-    query = target.lower()
+    cleaned = (extract_target(target) or target).strip()
+    query = cleaned.lower()
+
     for key, val in scammers_db.items():
         if key.lower() == query:
             return key, val
         if isinstance(val, dict) and str(val.get("id", "")).lower() == query:
             return key, val
+
+    if not query.startswith("@") and not query.isdigit():
+        at_query = "@" + query
+        for key, val in scammers_db.items():
+            if key.lower() == at_query:
+                return key, val
+
     return None, None
 
 
+async def send_db_backup_to_admin(caption: str):
+    try:
+        db_doc = FSInputFile(DATA_FILE, filename=DATA_FILE)
+        await bot.send_document(
+            chat_id=ADMIN_ID,
+            document=db_doc,
+            caption=caption
+        )
+    except Exception as doc_err:
+        logger.error(f"Не удалось отправить файл базы {DATA_FILE}: {doc_err}")
+
+
 async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
-    reason = found_entry.get("reason", "Не указана") if isinstance(found_entry, dict) else str(found_entry)
+    complaints = normalize_entry_complaints(found_entry)
+    latest = complaints[-1]
+    reason = latest.get("reason", "Не указана")
+    post_link = latest.get("post_link") or CHANNEL_LINK
     scammer_id = found_entry.get("id") if isinstance(found_entry, dict) else None
-    post_link = (found_entry.get("post_link") if isinstance(found_entry, dict) else None) or CHANNEL_LINK
     id_display = f"<code>{scammer_id}</code>" if scammer_id else "<code>Не указан</code>"
+    count_line = f"\n📌 <b>Всего жалоб в базе:</b> {len(complaints)}" if len(complaints) > 1 else ""
 
     text = (
         f"⚠️ <b>ВНИМАНИЕ! ЭТО СКАМ!</b>\n\n"
@@ -175,6 +244,7 @@ async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
         f"🆔 {id_display}\n"
         f"❌ <b>Статус:</b> НАЙДЕН В БАЗЕ СКАМА\n"
         f"📝 <b>Причина:</b> {reason}"
+        f"{count_line}"
     )
     await bot.send_message(
         chat_id=chat_id,
@@ -332,8 +402,6 @@ async def cmd_start_deeplink(message: types.Message, state: FSMContext, command:
     if args.startswith("rep_"):
         raw_query = args[4:].replace("_", " ").strip()
         found_key, found_entry = find_scammer_entry(raw_query)
-        if not found_key and not raw_query.startswith("@") and raw_query.isalnum():
-            found_key, found_entry = find_scammer_entry("@" + raw_query)
 
         if found_key:
             await send_scammer_report_card(message.chat.id, found_key, found_entry)
@@ -520,257 +588,4 @@ async def approve_report(callback: types.CallbackQuery):
         elif media_type == "video_note" and file_id:
             await bot.send_video_note(
                 chat_id=REPORTS_CHANNEL_ID,
-                video_note=file_id
-            )
-            sent_msg = await bot.send_message(
-                chat_id=REPORTS_CHANNEL_ID,
-                text=channel_post,
-                parse_mode="HTML"
-            )
-        elif media_type == "document" and file_id:
-            sent_msg = await bot.send_document(
-                chat_id=REPORTS_CHANNEL_ID,
-                document=file_id,
-                caption=channel_post,
-                parse_mode="HTML"
-            )
-        else:
-            sent_msg = await bot.send_message(
-                chat_id=REPORTS_CHANNEL_ID,
-                text=channel_post,
-                parse_mode="HTML"
-            )
-
-        post_link = build_channel_post_link(REPORTS_CHANNEL_ID, sent_msg.message_id) if sent_msg else CHANNEL_LINK
-
-        saved_key = add_scammer_to_db(
-            raw_target=rep["target"],
-            reason=rep["description"],
-            proof=rep.get("proof_link") or f"report:{report_id}",
-            post_link=post_link
-        )
-
-        pending_reports.pop(report_id, None)
-        save_json(PENDING_FILE, pending_reports)
-
-        updated_text = (
-            (callback.message.caption or callback.message.text or "")
-            + f"\n\n✅ <b>Подтверждено, отправлено в канал и добавлено в базу ({saved_key})</b>"
-        )
-        if callback.message.caption is not None:
-            await callback.message.edit_caption(caption=updated_text, parse_mode="HTML", reply_markup=None)
-        else:
-            await callback.message.edit_text(text=updated_text, parse_mode="HTML", reply_markup=None)
-
-        try:
-            db_doc = FSInputFile(DATA_FILE, filename=DATA_FILE)
-            await bot.send_document(
-                chat_id=ADMIN_ID,
-                document=db_doc,
-                caption=f"Обновлённая база после добавления {saved_key} (записей: {len(scammers_db)})"
-            )
-        except Exception as doc_err:
-            logger.error(f"Не удалось отправить файл базы {DATA_FILE}: {doc_err}")
-
-        await callback.answer("Опубликовано, добавлено в базу и файл отправлен!")
-    except Exception as e:
-        await callback.answer(f"Ошибка публикации: {e}", show_alert=True)
-
-
-@dp.callback_query(F.data.startswith("reject_rep:"))
-async def reject_report(callback: types.CallbackQuery):
-    if not callback.from_user or callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет прав.", show_alert=True)
-        return
-
-    report_id = callback.data.split(":", 1)[1]
-    pending_reports.pop(report_id, None)
-    save_json(PENDING_FILE, pending_reports)
-
-    updated_text = (callback.message.caption or callback.message.text or "") + "\n\n❌ <b>Жалоба отклонена</b>"
-    if callback.message.caption is not None:
-        await callback.message.edit_caption(caption=updated_text, parse_mode="HTML", reply_markup=None)
-    else:
-        await callback.message.edit_text(text=updated_text, parse_mode="HTML", reply_markup=None)
-    await callback.answer("Жалоба отклонена.")
-
-
-@dp.callback_query(F.data == "stats")
-async def show_stats(callback: types.CallbackQuery):
-    if not callback.from_user or callback.from_user.id != ADMIN_ID:
-        await callback.answer()
-        return
-    await callback.message.edit_text(
-        f"Записей в базе: {len(scammers_db)}",
-        reply_markup=get_admin_inline_menu()
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "list_scammers")
-async def show_list(callback: types.CallbackQuery):
-    if not callback.from_user or callback.from_user.id != ADMIN_ID:
-        await callback.answer()
-        return
-
-    if not scammers_db:
-        text = "База пуста."
-    else:
-        lines = []
-        for target, info in list(scammers_db.items())[:15]:
-            reason = info.get("reason", "-") if isinstance(info, dict) else str(info)
-            lines.append(f"• {target} — {reason}")
-        text = "\n".join(lines)
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text="Назад", callback_data="back_menu")
-
-    await callback.message.edit_text(text, reply_markup=builder.as_markup())
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "back_menu")
-async def back_to_menu(callback: types.CallbackQuery):
-    if not callback.from_user or callback.from_user.id != ADMIN_ID:
-        await callback.answer()
-        return
-    await callback.message.edit_text("Панель администратора:", reply_markup=get_admin_inline_menu())
-    await callback.answer()
-
-
-@dp.message(
-    F.text
-    & (
-        F.text.lower().startswith("репорт")
-        | F.text.lower().startswith("жалоба")
-        | F.text.startswith("/add")
-    )
-)
-async def handle_admin_add(message: types.Message):
-    if not message.from_user or message.from_user.id != ADMIN_ID:
-        return
-
-    text = message.text.strip()
-    for prefix in ["репорт", "жалоба", "/add"]:
-        if text.lower().startswith(prefix):
-            text = text[len(prefix):].strip()
-            break
-
-    args = text.split("|")
-    if len(args) < 2:
-        await message.reply("Формат: репорт <@username / id> | <причина> [| пруфы]")
-        return
-
-    target = args[0].strip()
-    reason = args[1].strip()
-    proof = args[2].strip() if len(args) > 2 else "-"
-
-    saved_key = add_scammer_to_db(target, reason, proof, post_link=CHANNEL_LINK)
-    await message.reply(f"Добавлено: {saved_key}")
-
-
-@dp.message(F.document)
-async def handle_db_file(message: types.Message):
-    if not message.from_user or message.from_user.id != ADMIN_ID:
-        return
-
-    doc = message.document
-    if not doc.file_name or not doc.file_name.endswith(".json"):
-        await message.reply("Нужен файл .json")
-        return
-
-    file_info = await bot.get_file(doc.file_id)
-    downloaded = await bot.download_file(file_info.file_path)
-
-    try:
-        raw_text = downloaded.read().decode("utf-8")
-        new_data = json.loads(raw_text)
-        if not isinstance(new_data, dict):
-            await message.reply("Неверный формат JSON.")
-            return
-
-        global scammers_db
-        scammers_db = new_data
-        save_json(DATA_FILE, scammers_db)
-        await message.reply(f"База загружена. Записей: {len(scammers_db)}")
-    except Exception as e:
-        await message.reply(f"Ошибка: {e}")
-
-
-@dp.message(F.text)
-async def check_scammer(message: types.Message):
-    if not message.text:
-        return
-
-    raw = message.text.strip()
-    if raw.startswith("/"):
-        return
-
-    if raw.lower().startswith(("репорт", "жалоба")) and "|" in raw:
-        return
-
-    target = extract_target(raw)
-    if not target:
-        return
-
-    logger.info(f"Проверка цели '{target}' в чате {message.chat.id} от {message.from_user.id if message.from_user else 0}")
-
-    found_key, found_entry = find_scammer_entry(target)
-
-    if found_key:
-        reason = found_entry.get("reason", "Не указана") if isinstance(found_entry, dict) else str(found_entry)
-        id_line = resolve_display_id(found_key, message, found_entry)
-
-        me = await bot.get_me()
-        clean_code = re.sub(r"[^A-Za-z0-9_]", "", found_key.lstrip("@"))
-        deep_link = f"https://t.me/{me.username}?start=rep_{clean_code}" if me.username and clean_code else CHANNEL_LINK
-
-        reply_text = (
-            f"⚠️ <b>ВНИМАНИЕ! ЭТО СКАМ!</b>\n\n"
-            f"👤 <b>Пользователь:</b> {found_key}\n"
-            f"🆔 {id_line}\n"
-            f"❌ <b>Статус:</b> НАЙДЕН В БАЗЕ СКАМА\n"
-            f"📝 <b>Причина:</b> {reason}\n"
-            f'🔗 <a href="{deep_link}">Открыть жалобу в боте</a>'
-        )
-    else:
-        id_line = resolve_display_id(target, message, None)
-        reply_text = (
-            f"✅ <b>ПРОВЕРКА ПРОЙДЕНА</b>\n\n"
-            f"👤 <b>Пользователь:</b> {target}\n"
-            f"🆔 {id_line}\n"
-            f"ℹ️ <b>Статус:</b> В базе скама отсутствует."
-        )
-
-    try:
-        await message.reply(reply_text, parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Ошибка ответа на проверку '{target}': {e}")
-        try:
-            await message.answer(reply_text, parse_mode="HTML")
-        except Exception as e2:
-            logger.error(f"Повторная ошибка отправки ответа '{target}': {e2}")
-
-
-async def handle_ping(request):
-    return web.Response(text="Bot is running!")
-
-
-async def start_web_server():
-    app = web.Application()
-    app.router.add_get("/", handle_ping)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = int(os.environ.get("PORT", 8080))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-
-
-async def main():
-    await start_web_server()
-    logging.info("Бот запущен!")
-    await dp.start_polling(bot, skip_updates=False)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+                video_note=file_
