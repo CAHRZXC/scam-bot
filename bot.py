@@ -128,8 +128,29 @@ def extract_target(text: str):
     return None
 
 
+def parse_target_identifiers(text: str):
+    """Извлекает из текста одновременно @username и числовой ID, если оба указаны."""
+    if not text:
+        return None, None
+    username_match = re.search(r"@[A-Za-z0-9_]{2,}", text)
+    id_match = re.search(r"\b\d{5,15}\b", text)
+    username = username_match.group(0) if username_match else None
+    numeric_id = id_match.group(0) if id_match else None
+    return username, numeric_id
+
+
+def get_entry_usernames(key: str, db_entry) -> list[str]:
+    result = []
+    if key.startswith("@"):
+        result.append(key)
+    if isinstance(db_entry, dict) and isinstance(db_entry.get("usernames"), list):
+        for u in db_entry["usernames"]:
+            if isinstance(u, str) and u.startswith("@") and u.lower() not in [x.lower() for x in result]:
+                result.append(u)
+    return result
+
+
 def normalize_entry_complaints(db_entry):
-    """Возвращает список жалоб из записи в любом формате (старом или новом)."""
     if isinstance(db_entry, dict):
         if isinstance(db_entry.get("complaints"), list) and db_entry["complaints"]:
             return db_entry["complaints"]
@@ -147,6 +168,72 @@ def normalize_entry_complaints(db_entry):
     }]
 
 
+def find_scammer_entry(target: str):
+    if not target:
+        return None, None
+    cleaned = (extract_target(target) or target).strip()
+    query = cleaned.lower()
+
+    for key, val in scammers_db.items():
+        if key.lower() == query:
+            return key, val
+        if isinstance(val, dict):
+            if str(val.get("id", "")).lower() == query:
+                return key, val
+            for u in get_entry_usernames(key, val):
+                if u.lower() == query:
+                    return key, val
+
+    if not query.startswith("@") and not query.isdigit():
+        at_query = "@" + query
+        for key, val in scammers_db.items():
+            if key.lower() == at_query:
+                return key, val
+            if isinstance(val, dict):
+                for u in get_entry_usernames(key, val):
+                    if u.lower() == at_query:
+                        return key, val
+
+    return None, None
+
+
+def sync_scammer_identity(found_key: str, numeric_id: str | None = None, new_username: str | None = None):
+    """Привязывает числовой ID и новый @username к существующей записи и сохраняет базу."""
+    if found_key not in scammers_db:
+        return False
+
+    entry = scammers_db[found_key]
+    complaints = normalize_entry_complaints(entry)
+    existing_id = str(entry.get("id")) if isinstance(entry, dict) and entry.get("id") else None
+    if not existing_id and found_key.isdigit():
+        existing_id = found_key
+
+    usernames = get_entry_usernames(found_key, entry)
+    changed = False
+
+    if numeric_id and existing_id != str(numeric_id):
+        existing_id = str(numeric_id)
+        changed = True
+
+    if new_username and new_username.startswith("@"):
+        if new_username.lower() not in [u.lower() for u in usernames]:
+            usernames.append(new_username)
+            changed = True
+
+    if changed:
+        scammers_db[found_key] = {
+            "id": existing_id,
+            "usernames": usernames,
+            "reason": complaints[-1]["reason"],
+            "proof": complaints[-1]["proof"],
+            "post_link": complaints[-1]["post_link"],
+            "complaints": complaints,
+        }
+        save_json(DATA_FILE, scammers_db)
+
+    return changed
+
+
 def resolve_display_id(target: str, message: types.Message, db_entry):
     if isinstance(db_entry, dict) and db_entry.get("id"):
         return f"<code>{db_entry['id']}</code>"
@@ -160,9 +247,10 @@ def resolve_display_id(target: str, message: types.Message, db_entry):
 
 
 def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link: str = None):
-    extracted = extract_target(raw_target) or raw_target.strip()
+    parsed_user, parsed_id = parse_target_identifiers(raw_target)
+    extracted = parsed_user or parsed_id or raw_target.strip()
     key = extracted
-    scammer_id = extracted if extracted.isdigit() else None
+    scammer_id = parsed_id or (extracted if extracted.isdigit() else None)
     final_post_link = post_link or CHANNEL_LINK
 
     new_complaint = {
@@ -172,22 +260,36 @@ def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link:
         "post_link": final_post_link,
     }
 
-    existing_key, existing_val = find_scammer_entry(key)
+    existing_key, existing_val = (None, None)
+    if parsed_id:
+        existing_key, existing_val = find_scammer_entry(parsed_id)
+    if not existing_key and parsed_user:
+        existing_key, existing_val = find_scammer_entry(parsed_user)
+    if not existing_key:
+        existing_key, existing_val = find_scammer_entry(key)
+
     if existing_key:
         key = existing_key
         complaints = list(normalize_entry_complaints(existing_val))
         complaints.append(new_complaint)
         existing_id = existing_val.get("id") if isinstance(existing_val, dict) else scammer_id
+        usernames = get_entry_usernames(key, existing_val)
+        if parsed_user and parsed_user.lower() not in [u.lower() for u in usernames]:
+            usernames.append(parsed_user)
+
         scammers_db[key] = {
             "id": existing_id or scammer_id,
+            "usernames": usernames,
             "reason": complaints[-1]["reason"],
             "proof": complaints[-1]["proof"],
             "post_link": complaints[-1]["post_link"],
             "complaints": complaints,
         }
     else:
+        usernames = [parsed_user] if parsed_user else []
         scammers_db[key] = {
             "id": scammer_id,
+            "usernames": usernames,
             "reason": reason,
             "proof": proof,
             "post_link": final_post_link,
@@ -198,23 +300,35 @@ def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link:
     return key
 
 
-def find_scammer_entry(target: str):
-    cleaned = (extract_target(target) or target).strip()
-    query = cleaned.lower()
+def remove_scammer_from_db(raw_target: str):
+    extracted = (extract_target(raw_target) or raw_target).strip()
+    query = extracted.lower()
+    matched_keys = []
 
     for key, val in scammers_db.items():
         if key.lower() == query:
-            return key, val
-        if isinstance(val, dict) and str(val.get("id", "")).lower() == query:
-            return key, val
+            matched_keys.append(key)
+            continue
+        if isinstance(val, dict):
+            if str(val.get("id", "")).lower() == query:
+                matched_keys.append(key)
+                continue
+            if any(u.lower() == query for u in get_entry_usernames(key, val)):
+                matched_keys.append(key)
 
-    if not query.startswith("@") and not query.isdigit():
+    if not matched_keys and not query.startswith("@") and not query.isdigit():
         at_query = "@" + query
         for key, val in scammers_db.items():
-            if key.lower() == at_query:
-                return key, val
+            if key.lower() == at_query or any(u.lower() == at_query for u in get_entry_usernames(key, val)):
+                matched_keys.append(key)
 
-    return None, None
+    for key in matched_keys:
+        scammers_db.pop(key, None)
+
+    if matched_keys:
+        save_json(DATA_FILE, scammers_db)
+
+    return matched_keys
 
 
 async def send_db_backup_to_admin(caption: str):
@@ -229,6 +343,16 @@ async def send_db_backup_to_admin(caption: str):
         logger.error(f"Не удалось отправить файл базы {DATA_FILE}: {doc_err}")
 
 
+def format_history_block(found_key: str, found_entry) -> str:
+    usernames = get_entry_usernames(found_key, found_entry)
+    if not usernames:
+        return ""
+    lines = ["\n📜 <b>История юзернеймов:</b>"]
+    for i, uname in enumerate(usernames, start=1):
+        lines.append(f"{i}. {uname}")
+    return "\n".join(lines)
+
+
 async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
     complaints = normalize_entry_complaints(found_entry)
     latest = complaints[-1]
@@ -237,6 +361,7 @@ async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
     scammer_id = found_entry.get("id") if isinstance(found_entry, dict) else None
     id_display = f"<code>{scammer_id}</code>" if scammer_id else "<code>Не указан</code>"
     count_line = f"\n📌 <b>Всего жалоб в базе:</b> {len(complaints)}" if len(complaints) > 1 else ""
+    history_block = format_history_block(found_key, found_entry)
 
     text = (
         f"⚠️ <b>ВНИМАНИЕ! ЭТО СКАМ!</b>\n\n"
@@ -245,6 +370,7 @@ async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
         f"❌ <b>Статус:</b> НАЙДЕН В БАЗЕ СКАМА\n"
         f"📝 <b>Причина:</b> {reason}"
         f"{count_line}"
+        f"{history_block}"
     )
     await bot.send_message(
         chat_id=chat_id,
@@ -460,132 +586,4 @@ async def btn_check_prompt(message: types.Message, state: FSMContext):
 async def start_user_report(message: types.Message, state: FSMContext):
     await state.clear()
     await state.set_state(ReportForm.waiting_target)
-    await message.answer("Введите логин (@username) или ID мошенника:")
-
-
-@dp.message(ReportForm.waiting_target, F.text)
-async def process_report_target(message: types.Message, state: FSMContext):
-    target = message.text.strip()
-    if not target:
-        await message.answer("Введите логин или ID мошенника:")
-        return
-    await state.update_data(report_target=target)
-    await state.set_state(ReportForm.waiting_details)
-    await message.answer(
-        "Опишите ситуацию и отправьте скрины/ссылки одним сообщением:\n\n"
-        "❗️ Пожалуйста, убедитесь, что все личные данные зарисованы, прежде чем отправлять. "
-        "В противном случае жалоба будет отклонена.\n\n"
-        "❗️ Отправьте не более 10 скриншотов одним сообщением."
-    )
-
-
-@dp.message(ReportForm.waiting_details)
-async def process_report_details(message: types.Message, state: FSMContext):
-    if message.media_group_id:
-        group_key = f"{message.chat.id}_{message.media_group_id}"
-        media_group_buffer.setdefault(group_key, []).append(message)
-        if group_key not in media_group_tasks:
-            media_group_tasks[group_key] = asyncio.create_task(flush_media_group(group_key, state))
-        return
-
-    media_type = None
-    file_id = None
-    photo_ids = []
-
-    if message.photo:
-        media_type = "photo"
-        file_id = message.photo[-1].file_id
-        photo_ids = [file_id]
-    elif message.video:
-        media_type = "video"
-        file_id = message.video.file_id
-    elif message.voice:
-        media_type = "voice"
-        file_id = message.voice.file_id
-    elif message.video_note:
-        media_type = "video_note"
-        file_id = message.video_note.file_id
-    elif message.document:
-        media_type = "document"
-        file_id = message.document.file_id
-
-    raw_text = message.caption or message.text or ""
-    proof_link = extract_link(raw_text)
-
-    if not media_type and not proof_link:
-        await message.answer("Жалобы без пруфов не принимаются")
-        return
-
-    await finalize_report_submission(
-        chat_id=message.chat.id,
-        state=state,
-        sender=message.from_user,
-        first_message_id=message.message_id,
-        media_type=media_type,
-        file_id=file_id,
-        photo_ids=photo_ids,
-        raw_text=raw_text,
-        proof_link=proof_link,
-    )
-
-
-@dp.callback_query(F.data.startswith("approve_rep:"))
-async def approve_report(callback: types.CallbackQuery):
-    if not callback.from_user or callback.from_user.id != ADMIN_ID:
-        await callback.answer("Нет прав.", show_alert=True)
-        return
-
-    report_id = callback.data.split(":", 1)[1]
-    rep = pending_reports.get(report_id)
-    if not rep:
-        await callback.answer("Жалоба уже обработана или не найдена.", show_alert=True)
-        return
-
-    channel_post = (
-        "🚨 <b>ПОДТВЕРЖДЁННАЯ ЖАЛОБА</b>\n\n"
-        f"👤 <b>Нарушитель:</b> {rep['target']}\n"
-        f"📨 <b>Отправитель:</b> {rep['sender_info']} (<code>{rep['sender_id']}</code>)\n"
-        f"📝 <b>Описание:</b> {rep['description']}"
-    )
-
-    try:
-        media_type = rep.get("media_type")
-        file_id = rep.get("file_id")
-        photo_ids = rep.get("photo_ids") or []
-        sent_msg = None
-
-        if len(photo_ids) > 1:
-            album = [InputMediaPhoto(media=pid) for pid in photo_ids[:10]]
-            sent_group = await bot.send_media_group(chat_id=REPORTS_CHANNEL_ID, media=album)
-            sent_msg = await bot.send_message(
-                chat_id=REPORTS_CHANNEL_ID,
-                text=channel_post,
-                parse_mode="HTML"
-            )
-            if sent_group:
-                sent_msg = sent_group[0]
-        elif media_type == "photo" and file_id:
-            sent_msg = await bot.send_photo(
-                chat_id=REPORTS_CHANNEL_ID,
-                photo=file_id,
-                caption=channel_post,
-                parse_mode="HTML"
-            )
-        elif media_type == "video" and file_id:
-            sent_msg = await bot.send_video(
-                chat_id=REPORTS_CHANNEL_ID,
-                video=file_id,
-                caption=channel_post,
-                parse_mode="HTML"
-            )
-        elif media_type == "voice" and file_id:
-            sent_msg = await bot.send_voice(
-                chat_id=REPORTS_CHANNEL_ID,
-                voice=file_id,
-                caption=channel_post,
-                parse_mode="HTML"
-            )
-        elif media_type == "video_note" and file_id:
-            await bot.send_video_note(
-                chat_id=REPORTS_CHANNEL_ID,
-                video_note=file_
+    await message.answer("Введите логин (@use
