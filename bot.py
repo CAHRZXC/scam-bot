@@ -586,4 +586,4 @@ async def btn_check_prompt(message: types.Message, state: FSMContext):
 async def start_user_report(message: types.Message, state: FSMContext):
     await state.clear()
     await state.set_state(ReportForm.waiting_target)
-    await message.answer("Введите логин (@use
+    await message.answer("Введите логин (@username) или ID мошенника (можно сразу оба через пробел):")
