@@ -595,9 +595,11 @@ async def finalize_report_submission(
                 parse_mode="HTML",
                 reply_markup=get_moderation_keyboard(report_id)
             )
-        else:
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderat
+            else:
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=admin_text,
+            parse_mode="HTML",
+            reply_markup=get_moderation_keyboard(report_id)
+        )
+    
