@@ -20,6 +20,7 @@ CHANNEL_LINK = "https://t.me/+cowjUfhNz6kzMjNh"
 
 DATA_FILE = "scammers.json"
 PENDING_FILE = "pending_reports.json"
+ACTION_REQUESTS_FILE = "report_action_requests.json"
 
 LINK_PATTERN = re.compile(r"(https?://\S+|t\.me/\S+|www\.\S+)", re.IGNORECASE)
 
@@ -42,6 +43,7 @@ def save_json(filename, data):
 
 scammers_db = load_json(DATA_FILE)
 pending_reports = load_json(PENDING_FILE)
+action_requests = load_json(ACTION_REQUESTS_FILE)
 
 media_group_buffer = {}
 media_group_tasks = {}
@@ -56,15 +58,21 @@ dp = Dispatcher(storage=MemoryStorage())
 class ReportForm(StatesGroup):
     waiting_target = State()
     waiting_details = State()
+    waiting_confirm = State()
 
 
 class ManageReportsForm(StatesGroup):
     waiting_target = State()
 
 
+class EditMyReportForm(StatesGroup):
+    waiting_new_text = State()
+
+
 def get_reply_menu():
     builder = ReplyKeyboardBuilder()
     builder.button(text="Подать жалобу")
+    builder.button(text="Мои жалобы")
     builder.button(text="Проверить юзер")
     builder.button(text="Статистика")
     builder.button(text="Что за бот")
@@ -85,6 +93,14 @@ def get_moderation_keyboard(report_id: str):
     builder = InlineKeyboardBuilder()
     builder.button(text="Подтвердить жалобу", callback_data=f"approve_rep:{report_id}")
     builder.button(text="Отклонить", callback_data=f"reject_rep:{report_id}")
+    builder.adjust(2)
+    return builder.as_markup()
+
+
+def get_draft_confirm_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Подтвердить", callback_data="confirm_draft_rep")
+    builder.button(text="Отмена", callback_data="cancel_draft_rep")
     builder.adjust(2)
     return builder.as_markup()
 
@@ -168,6 +184,20 @@ def normalize_entry_complaints(db_entry):
     }]
 
 
+def sync_entry_summary(found_key: str):
+    entry = scammers_db.get(found_key)
+    if not isinstance(entry, dict):
+        return
+    complaints = normalize_entry_complaints(entry)
+    if not complaints:
+        scammers_db.pop(found_key, None)
+        return
+    entry["complaints"] = complaints
+    entry["reason"] = complaints[-1].get("reason", "Не указана")
+    entry["proof"] = complaints[-1].get("proof", "-")
+    entry["post_link"] = complaints[-1].get("post_link") or CHANNEL_LINK
+
+
 def find_scammer_entry(target: str):
     if not target:
         return None, None
@@ -246,7 +276,14 @@ def resolve_display_id(target: str, message: types.Message, db_entry):
     return "<code>Скрыт (еще не писал в группе)</code>"
 
 
-def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link: str = None):
+def add_scammer_to_db(
+    raw_target: str,
+    reason: str,
+    proof: str = "-",
+    post_link: str = None,
+    author_id: int | None = None,
+    author_username: str | None = None,
+):
     parsed_user, parsed_id = parse_target_identifiers(raw_target)
     extracted = parsed_user or parsed_id or raw_target.strip()
     key = extracted
@@ -258,6 +295,8 @@ def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link:
         "reason": reason,
         "proof": proof,
         "post_link": final_post_link,
+        "author_id": author_id,
+        "author_username": author_username,
     }
 
     existing_key, existing_val = (None, None)
@@ -297,38 +336,32 @@ def add_scammer_to_db(raw_target: str, reason: str, proof: str = "-", post_link:
         }
 
     save_json(DATA_FILE, scammers_db)
-    return key
+    return key, new_complaint["id"]
 
 
-def remove_scammer_from_db(raw_target: str):
-    extracted = (extract_target(raw_target) or raw_target).strip()
-    query = extracted.lower()
-    matched_keys = []
+def get_user_own_complaints(user: types.User) -> list[dict]:
+    items = []
+    uid_str = str(user.id)
+    uname_clean = (user.username or "").lstrip("@").lower()
 
     for key, val in scammers_db.items():
-        if key.lower() == query:
-            matched_keys.append(key)
-            continue
-        if isinstance(val, dict):
-            if str(val.get("id", "")).lower() == query:
-                matched_keys.append(key)
-                continue
-            if any(u.lower() == query for u in get_entry_usernames(key, val)):
-                matched_keys.append(key)
+        complaints = normalize_entry_complaints(val)
+        for idx, comp in enumerate(complaints):
+            comp_author_id = comp.get("author_id")
+            comp_author_uname = str(comp.get("author_username") or "").lstrip("@").lower()
+            matched = False
+            if comp_author_id is not None and str(comp_author_id) == uid_str:
+                matched = True
+            elif comp_author_id is None and uname_clean and comp_author_uname == uname_clean:
+                matched = True
 
-    if not matched_keys and not query.startswith("@") and not query.isdigit():
-        at_query = "@" + query
-        for key, val in scammers_db.items():
-            if key.lower() == at_query or any(u.lower() == at_query for u in get_entry_usernames(key, val)):
-                matched_keys.append(key)
-
-    for key in matched_keys:
-        scammers_db.pop(key, None)
-
-    if matched_keys:
-        save_json(DATA_FILE, scammers_db)
-
-    return matched_keys
+            if matched:
+                items.append({
+                    "scammer_key": key,
+                    "complaint": comp,
+                    "index": idx + 1,
+                })
+    return items
 
 
 async def send_db_backup_to_admin(caption: str):
@@ -364,10 +397,10 @@ async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
     history_block = format_history_block(found_key, found_entry)
 
     text = (
-        f"⚠️ <b>ВНИМАНИЕ! ЭТО СКАМ!</b>\n\n"
+        f"📋 <b>НАЙДЕНА ЖАЛОБА</b>\n\n"
         f"👤 <b>Пользователь:</b> {found_key}\n"
         f"🆔 {id_display}\n"
-        f"❌ <b>Статус:</b> НАЙДЕН В БАЗЕ СКАМА\n"
+        f"📌 <b>Статус:</b> ЕСТЬ ЖАЛОБА В БАЗЕ\n"
         f"📝 <b>Причина:</b> {reason}"
         f"{count_line}"
         f"{history_block}"
@@ -380,7 +413,24 @@ async def send_scammer_report_card(chat_id: int, found_key: str, found_entry):
     )
 
 
-async def finalize_report_submission(
+def format_report_preview_text(target: str, description: str, photo_count: int, media_type: str | None) -> str:
+    media_note = ""
+    if photo_count > 1:
+        media_note = f"\n🖼 <b>Вложений:</b> альбом ({photo_count} фото)"
+    elif media_type:
+        media_note = f"\n📎 <b>Вложение:</b> {media_type}"
+
+    return (
+        "👁 <b>Вот так будет выглядеть ваша жалоба:</b>\n\n"
+        "🚨 <b>ПОДТВЕРЖДЁННАЯ ЖАЛОБА</b>\n\n"
+        f"👤 <b>Нарушитель:</b> {target}\n"
+        f"📝 <b>Описание:</b> {description}"
+        f"{media_note}\n\n"
+        "Отправляем жалобу на проверку?"
+    )
+
+
+async def show_draft_preview(
     chat_id: int,
     state: FSMContext,
     sender: types.User | None,
@@ -397,12 +447,86 @@ async def finalize_report_submission(
     sender_info = f"@{sender.username}" if sender and sender.username else f"ID {sender_id}"
     description = raw_text.strip() if raw_text.strip() else "(без текстового описания)"
 
-    report_id = str(first_message_id) + f"_{sender_id}"
+    draft = {
+        "target": target,
+        "sender_info": sender_info,
+        "sender_id": sender_id,
+        "sender_username": sender.username if sender else None,
+        "description": description,
+        "proof_link": proof_link,
+        "media_type": media_type,
+        "file_id": file_id,
+        "photo_ids": photo_ids,
+        "first_message_id": first_message_id,
+    }
+    await state.update_data(draft_report=draft)
+    await state.set_state(ReportForm.waiting_confirm)
+
+    preview_text = format_report_preview_text(
+        target=target,
+        description=description,
+        photo_count=len(photo_ids),
+        media_type=media_type,
+    )
+    markup = get_draft_confirm_keyboard()
+
+    if len(photo_ids) > 1:
+        album = [InputMediaPhoto(media=pid) for pid in photo_ids[:10]]
+        await bot.send_media_group(chat_id=chat_id, media=album)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=preview_text,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+    elif media_type == "photo" and file_id:
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=file_id,
+            caption=preview_text,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+    elif media_type == "video" and file_id:
+        await bot.send_video(
+            chat_id=chat_id,
+            video=file_id,
+            caption=preview_text,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+    else:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=preview_text,
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+
+
+async def finalize_report_submission(
+    chat_id: int,
+    state: FSMContext,
+    draft: dict,
+):
+    target = draft.get("target", "Не указан")
+    sender_info = draft.get("sender_info", "Неизвестно")
+    sender_id = draft.get("sender_id", 0)
+    sender_username = draft.get("sender_username")
+    description = draft.get("description", "(без текстового описания)")
+    proof_link = draft.get("proof_link")
+    media_type = draft.get("media_type")
+    file_id = draft.get("file_id")
+    photo_ids = draft.get("photo_ids") or []
+    first_message_id = draft.get("first_message_id", 0)
+
+    report_id = str(first_message_id) + f"_{sender_id}_{uuid.uuid4().hex[:6]}"
 
     pending_reports[report_id] = {
         "target": target,
         "sender_info": sender_info,
         "sender_id": sender_id,
+        "sender_username": sender_username,
         "description": description,
         "proof_link": proof_link,
         "media_type": media_type,
@@ -476,114 +600,4 @@ async def finalize_report_submission(
                 chat_id=ADMIN_ID,
                 text=admin_text,
                 parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-
-        await bot.send_message(
-            chat_id=chat_id,
-            text=(
-                "Жалоба отправлена на рассмотрение.\n"
-                f'Канал с жалобами: <a href="{CHANNEL_LINK}">открыть канал</a>'
-            ),
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        await bot.send_message(chat_id=chat_id, text=f"Ошибка при отправке жалобы на проверку: {e}")
-
-    await state.clear()
-
-
-async def flush_media_group(group_key: str, state: FSMContext):
-    await asyncio.sleep(0.8)
-    items = media_group_buffer.pop(group_key, [])
-    media_group_tasks.pop(group_key, None)
-
-    if not items:
-        return
-
-    first = items[0]
-    photo_ids = [m.photo[-1].file_id for m in items if m.photo]
-    captions = [m.caption.strip() for m in items if m.caption and m.caption.strip()]
-    joined_text = "\n".join(captions)
-    proof_link = extract_link(joined_text)
-
-    await finalize_report_submission(
-        chat_id=first.chat.id,
-        state=state,
-        sender=first.from_user,
-        first_message_id=first.message_id,
-        media_type="photo" if photo_ids else None,
-        file_id=photo_ids[0] if photo_ids else None,
-        photo_ids=photo_ids,
-        raw_text=joined_text,
-        proof_link=proof_link,
-    )
-
-
-@dp.message(CommandStart(deep_link=True))
-async def cmd_start_deeplink(message: types.Message, state: FSMContext, command: CommandStart):
-    await state.clear()
-    args = (command.args or "").strip()
-
-    if args.startswith("rep_"):
-        raw_query = args[4:].replace("_", " ").strip()
-        found_key, found_entry = find_scammer_entry(raw_query)
-
-        if found_key:
-            await send_scammer_report_card(message.chat.id, found_key, found_entry)
-            return
-
-    await message.answer(
-        "Бот проверки пользователей и приёма жалоб.\n"
-        "В группах просто отправь @username или ID — я проверю по базе.\n"
-        f'Канал с жалобами: <a href="{CHANNEL_LINK}">перейти в канал</a>',
-        parse_mode="HTML",
-        reply_markup=get_reply_menu() if message.chat.type == "private" else None
-    )
-    if message.from_user and message.from_user.id == ADMIN_ID:
-        await message.answer("Панель администратора:", reply_markup=get_admin_inline_menu())
-
-
-@dp.message(Command("start", "menu"))
-async def cmd_start(message: types.Message, state: FSMContext):
-    await state.clear()
-    if message.chat.type == "private":
-        await message.answer(
-            "Бот проверки пользователей и приёма жалоб.\n"
-            "В группах просто отправь @username или ID — я проверю по базе.\n"
-            f'Канал с жалобами: <a href="{CHANNEL_LINK}">перейти в канал</a>',
-            parse_mode="HTML",
-            reply_markup=get_reply_menu()
-        )
-    if message.from_user and message.from_user.id == ADMIN_ID:
-        await message.answer("Панель администратора:", reply_markup=get_admin_inline_menu())
-
-
-@dp.message(F.text == "Что за бот")
-async def btn_about(message: types.Message):
-    await message.answer(
-        "Бот проверяет пользователей и ID по базе скамеров.\n"
-        "Чтобы подать жалобу — нажми «Подать жалобу» или напиши /report.\n"
-        f'Канал с жалобами: <a href="{CHANNEL_LINK}">перейти в канал</a>',
-        parse_mode="HTML",
-        reply_markup=get_reply_menu() if message.chat.type == "private" else None
-    )
-
-
-@dp.message(F.text == "Статистика")
-async def btn_stats(message: types.Message):
-    await message.answer(f"Записей в базе: {len(scammers_db)}")
-
-
-@dp.message(F.text == "Проверить юзер")
-async def btn_check_prompt(message: types.Message, state: FSMContext):
-    await state.clear()
-    await message.answer("Отправь @username или ID пользователя для проверки.")
-
-
-@dp.message(F.text == "Подать жалобу")
-@dp.message(Command("report"))
-async def start_user_report(message: types.Message, state: FSMContext):
-    await state.clear()
-    await state.set_state(ReportForm.waiting_target)
-    await message.answer("Введите логин (@username) или ID мошенника (можно сразу оба через пробел):")
+                reply_markup=get_moderat
