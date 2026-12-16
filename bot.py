@@ -587,7 +587,7 @@ async def finalize_report_submission(
                 parse_mode="HTML",
                 reply_markup=get_moderation_keyboard(report_id)
             )
-        elif media_type == "document" and file_id:
+                elif media_type == "document" and file_id:
             await bot.send_document(
                 chat_id=ADMIN_ID,
                 document=file_id,
@@ -595,11 +595,10 @@ async def finalize_report_submission(
                 parse_mode="HTML",
                 reply_markup=get_moderation_keyboard(report_id)
             )
-            else:
-        await bot.send_message(
-            chat_id=ADMIN_ID,
-            text=admin_text,
-            parse_mode="HTML",
-            reply_markup=get_moderation_keyboard(report_id)
-        )
-    
+        else:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=admin_text,
+                parse_mode="HTML",
+                reply_markup=get_moderation_keyboard(report_id)
+                )
