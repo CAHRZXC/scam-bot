@@ -145,7 +145,6 @@ def extract_target(text: str):
 
 
 def parse_target_identifiers(text: str):
-    """Извлекает из текста одновременно @username и числовой ID, если оба указаны."""
     if not text:
         return None, None
     username_match = re.search(r"@[A-Za-z0-9_]{2,}", text)
@@ -228,7 +227,6 @@ def find_scammer_entry(target: str):
 
 
 def sync_scammer_identity(found_key: str, numeric_id: str | None = None, new_username: str | None = None):
-    """Привязывает числовой ID и новый @username к существующей записи и сохраняет базу."""
     if found_key not in scammers_db:
         return False
 
@@ -337,6 +335,37 @@ def add_scammer_to_db(
 
     save_json(DATA_FILE, scammers_db)
     return key, new_complaint["id"]
+
+
+def delete_complaint_immediately(found_key: str, comp_id: str | None = None) -> tuple[bool, str]:
+    """Мгновенно удаляет конкретную жалобу или всю запись из базы."""
+    entry = scammers_db.get(found_key)
+    if not entry:
+        return False, "Запись не найдена."
+
+    complaints = list(normalize_entry_complaints(entry))
+    if comp_id:
+        remaining = [c for c in complaints if c.get("id") != comp_id]
+        if not remaining:
+            scammers_db.pop(found_key, None)
+            save_json(DATA_FILE, scammers_db)
+            return True, f"Последняя жалоба на <b>{found_key}</b> удалена, запись убрана из базы."
+        existing_id = entry.get("id") if isinstance(entry, dict) else None
+        usernames = get_entry_usernames(found_key, entry)
+        scammers_db[found_key] = {
+            "id": existing_id,
+            "usernames": usernames,
+            "reason": remaining[-1]["reason"],
+            "proof": remaining[-1]["proof"],
+            "post_link": remaining[-1]["post_link"],
+            "complaints": remaining,
+        }
+        save_json(DATA_FILE, scammers_db)
+        return True, f"Жалоба на <b>{found_key}</b> удалена (осталось жалоб: {len(remaining)})."
+
+    scammers_db.pop(found_key, None)
+    save_json(DATA_FILE, scammers_db)
+    return True, f"Все жалобы на <b>{found_key}</b> удалены из базы."
 
 
 def get_user_own_complaints(user: types.User) -> list[dict]:
@@ -568,37 +597,4 @@ async def finalize_report_submission(
                 parse_mode="HTML",
                 reply_markup=get_moderation_keyboard(report_id)
             )
-        elif media_type == "voice" and file_id:
-            await bot.send_voice(
-                chat_id=ADMIN_ID,
-                voice=file_id,
-                caption=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-        elif media_type == "video_note" and file_id:
-            await bot.send_video_note(
-                chat_id=ADMIN_ID,
-                video_note=file_id
-            )
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-                elif media_type == "document" and file_id:
-            await bot.send_document(
-                chat_id=ADMIN_ID,
-                document=file_id,
-                caption=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-        else:
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-                )
+        elif media_t
