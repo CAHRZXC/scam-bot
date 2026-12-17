@@ -597,4 +597,14 @@ async def finalize_report_submission(
                 parse_mode="HTML",
                 reply_markup=get_moderation_keyboard(report_id)
             )
-        elif media_t
+                elif media_type == "video_note" and file_id:
+            await bot.send_video_note(
+                chat_id=ADMIN_ID,
+                video_note=file_id
+            )
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=admin_text,
+                parse_mode="HTML",
+                reply_markup=get_moderation_keyboard(report_id)
+            )
