@@ -4,6 +4,7 @@ import json
 import uuid
 import asyncio
 import logging
+from datetime import datetime, timezone
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, CommandStart
@@ -21,6 +22,7 @@ CHANNEL_LINK = "https://t.me/+cowjUfhNz6kzMjNh"
 DATA_FILE = "scammers.json"
 PENDING_FILE = "pending_reports.json"
 ACTION_REQUESTS_FILE = "report_action_requests.json"
+STATS_FILE = "check_stats.json"
 
 LINK_PATTERN = re.compile(r"(https?://\S+|t\.me/\S+|www\.\S+)", re.IGNORECASE)
 
@@ -44,6 +46,43 @@ def save_json(filename, data):
 scammers_db = load_json(DATA_FILE)
 pending_reports = load_json(PENDING_FILE)
 action_requests = load_json(ACTION_REQUESTS_FILE)
+check_stats = load_json(STATS_FILE)
+
+if not isinstance(check_stats.get("days"), dict):
+    check_stats["days"] = {}
+if not isinstance(check_stats.get("months"), dict):
+    check_stats["months"] = {}
+if not isinstance(check_stats.get("total_checks"), int):
+    check_stats["total_checks"] = 0
+
+
+def record_group_check():
+    now = datetime.now(timezone.utc)
+    day_key = now.strftime("%Y-%m-%d")
+    month_key = now.strftime("%Y-%m")
+
+    check_stats["total_checks"] = int(check_stats.get("total_checks", 0)) + 1
+    check_stats["days"][day_key] = int(check_stats["days"].get(day_key, 0)) + 1
+    check_stats["months"][month_key] = int(check_stats["months"].get(month_key, 0)) + 1
+    save_json(STATS_FILE, check_stats)
+
+
+def format_stats_text() -> str:
+    now = datetime.now(timezone.utc)
+    day_key = now.strftime("%Y-%m-%d")
+    month_key = now.strftime("%Y-%m")
+
+    day_checks = int(check_stats.get("days", {}).get(day_key, 0))
+    month_checks = int(check_stats.get("months", {}).get(month_key, 0))
+    total_checks = int(check_stats.get("total_checks", 0))
+
+    return (
+        f"Записей в базе: {len(scammers_db)}\n"
+        f"Проверок в группах за день: {day_checks}\n"
+        f"Проверок в группах за месяц: {month_checks}\n"
+        f"Всего проверок в группах: {total_checks}"
+    )
+
 
 media_group_buffer = {}
 media_group_tasks = {}
@@ -338,7 +377,6 @@ def add_scammer_to_db(
 
 
 def delete_complaint_immediately(found_key: str, comp_id: str | None = None) -> tuple[bool, str]:
-    """Мгновенно удаляет конкретную жалобу или всю запись из базы."""
     entry = scammers_db.get(found_key)
     if not entry:
         return False, "Запись не найдена."
@@ -561,50 +599,5 @@ async def finalize_report_submission(
         "media_type": media_type,
         "file_id": file_id,
         "photo_ids": photo_ids,
-    }
-    save_json(PENDING_FILE, pending_reports)
-
-    admin_text = (
-        "🚨 <b>НОВАЯ ЖАЛОБА НА ПРОВЕРКУ</b>\n\n"
-        f"👤 <b>Нарушитель:</b> {target}\n"
-        f"📨 <b>Отправитель:</b> {sender_info} (<code>{sender_id}</code>)\n"
-        f"📝 <b>Описание:</b> {description}"
-    )
-
-    try:
-        if len(photo_ids) > 1:
-            album = [InputMediaPhoto(media=pid) for pid in photo_ids[:10]]
-            await bot.send_media_group(chat_id=ADMIN_ID, media=album)
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-        elif media_type == "photo" and file_id:
-            await bot.send_photo(
-                chat_id=ADMIN_ID,
-                photo=file_id,
-                caption=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-        elif media_type == "video" and file_id:
-            await bot.send_video(
-                chat_id=ADMIN_ID,
-                video=file_id,
-                caption=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
-                elif media_type == "video_note" and file_id:
-            await bot.send_video_note(
-                chat_id=ADMIN_ID,
-                video_note=file_id
-            )
-            await bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                parse_mode="HTML",
-                reply_markup=get_moderation_keyboard(report_id)
-            )
+}
+        
