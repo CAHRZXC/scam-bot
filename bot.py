@@ -1070,10 +1070,14 @@ async def send_delete_request_to_admin(callback: types.CallbackQuery):
     reason_text = comp.get("reason", "Не указана")
 
     mod_token = f"mod_{uuid.uuid4().hex[:8]}"
-    action_requests[mod_token] = {
+        action_requests[mod_token] = {
         "action": "delete",
         "scammer_key": scammer_key,
-        "complaint_id": comp_id
+        "complaint_id": comp_id,
+        "requester_id": meta["requester_id"],
+    }
+    save_json(ACTION_REQUESTS_FILE, action_requests)
+
 @dp.callback_query(F.data.startswith("approve_rep:"))
 async def approve_report(callback: types.CallbackQuery):
     if not callback.from_user or callback.from_user.id != ADMIN_ID:
