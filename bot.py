@@ -1070,7 +1070,7 @@ async def send_delete_request_to_admin(callback: types.CallbackQuery):
     reason_text = comp.get("reason", "Не указана")
 
     mod_token = f"mod_{uuid.uuid4().hex[:8]}"
-        action_requests[mod_token] = {
+    action_requests[mod_token] = {
         "action": "delete",
         "scammer_key": scammer_key,
         "complaint_id": comp_id,
