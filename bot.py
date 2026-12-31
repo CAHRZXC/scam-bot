@@ -16,7 +16,10 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import FSInputFile, InputMediaPhoto
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
-TOKEN = "8802626648:AAHYegmfNfmTSQoXIYkLL3Mu3Ok-QrEZI2Q"
+TOKEN = os.getenv("BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set in environment")
+    
 ADMIN_ID = 8405165103
 REPORTS_CHANNEL_ID = -1003725925366
 CHANNEL_LINK = "https://t.me/+cowjUfhNz6kzMjNh"
